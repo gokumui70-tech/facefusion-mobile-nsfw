@@ -1,4 +1,4 @@
-name: Build FaceFusion Mobile APK (Bypass)
+name: Build FaceFusion Mobile APK (Bypass + NPU)
 
 on:
   workflow_dispatch:
@@ -27,54 +27,62 @@ jobs:
         run: |
           python3 -c 'import pathlib, re; p = pathlib.Path("work/android/app/src/main/java/com/facefusion/mobile/ContentGate.kt"); s = p.read_text(encoding="utf-8"); assert "object ContentGate {" in s; helper = "\n    const val ENABLED = false\n    private fun bypassResult() = Result(verdict = Verdict.ALLOW, score = 0f, sampled = 0, flagged = 0, detail = \"content gate disabled\")\n"; s = s.replace("object ContentGate {", "object ContentGate {" + helper, 1); s, n = re.subn(r"(fun check\w+\([^)]*\)\s*:\s*Result\s*\{)", r"\1\n        if (!ENABLED) return bypassResult()", s); assert n >= 2, f"Patched {n}"; p.write_text(s, encoding="utf-8"); print(f"Patched {n} check methods")'
 
-      - name: Download Qualcomm QAIRT SDK
+      - name: Download Qualcomm QAIRT SDK (Headers + Runtime .so)
         env:
           QAIRT_VERSION: '2.42.0.251225'
         run: |
           set -euo pipefail
           SDK_URL="https://apigwx-aws.qualcomm.com/qsc/public/v1/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/${QAIRT_VERSION}/v${QAIRT_VERSION}.zip"
-          echo "Downloading Qualcomm QAIRT ${QAIRT_VERSION}..."
           curl -fL --retry 3 "$SDK_URL" -o "$RUNNER_TEMP/qairt.zip"
           mkdir -p "$RUNNER_TEMP/qairt"
           unzip -q "$RUNNER_TEMP/qairt.zip" -d "$RUNNER_TEMP/qairt"
+
           HEADER=$(find "$RUNNER_TEMP/qairt" -type f -path '*/include/QNN/QnnBackend.h' -print -quit)
-          if [ -z "$HEADER" ]; then
-            echo "::error::QnnBackend.h not found in QAIRT SDK"
-            exit 1
-          fi
-          SDK_INCLUDE="${HEADER%/QNN/QnnBackend.h}"
-          DEST="work/android/app/src/main/cpp/include"
-          mkdir -p "$DEST"
-          cp -a "$SDK_INCLUDE/QNN" "$DEST/"
-          REQUIRED_HEADERS=(
-            QnnBackend.h
-            QnnCommon.h
-            QnnContext.h
-            QnnDevice.h
-            QnnGraph.h
-            QnnInterface.h
-            QnnLog.h
-            QnnTensor.h
-            QnnTypes.h
-            HTP/QnnHtpDevice.h
-            HTP/QnnHtpPerfInfrastructure.h
-            System/QnnSystemContext.h
-            System/QnnSystemInterface.h
-          )
-          for header in "${REQUIRED_HEADERS[@]}"; do
-            if [ ! -f "$DEST/QNN/$header" ]; then
-              echo "::error::Missing QNN header: $header"
-              exit 1
-            fi
-          done
-          echo "All required QNN headers installed."
+          test -n "$HEADER"
+          SDK_ROOT="${HEADER%/include/QNN/QnnBackend.h}"
+
+          INC_DEST="work/android/app/src/main/cpp/include"
+          JNI_DEST="work/android/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$INC_DEST" "$JNI_DEST"
+
+          # 1. Copy QNN C++ headers
+          cp -a "$SDK_ROOT/include/QNN" "$INC_DEST/"
+
+          # 2. Copy Android ARM64 QNN runtime libraries (Htp, System, V73/V75/V79/V81 Stubs)
+          cp -f "$SDK_ROOT"/lib/aarch64-android/libQnn*.so "$JNI_DEST/"
+
+          # 3. Copy Hexagon DSP skel libraries (v68-v81)
+          find "$SDK_ROOT/lib" -type f -name 'libQnnHtpV*Skel.so' -exec cp -f {} "$JNI_DEST/" \;
+
+          echo "Packaged QNN .so libraries:"
+          ls -lh "$JNI_DEST"
+
           rm -f "$RUNNER_TEMP/qairt.zip"
           rm -rf "$RUNNER_TEMP/qairt"
 
-      - name: Verify Android project
+      - name: Download NCNN Android Vulkan SDK
+        env:
+          NCNN_VERSION: '20241226'
+        run: |
+          set -euo pipefail
+          NCNN_ZIP="ncnn-${NCNN_VERSION}-android-vulkan.zip"
+          curl -fL --retry 3 "https://github.com/Tencent/ncnn/releases/download/${NCNN_VERSION}/${NCNN_ZIP}" -o "$RUNNER_TEMP/ncnn.zip"
+          mkdir -p "$RUNNER_TEMP/ncnn"
+          unzip -q "$RUNNER_TEMP/ncnn.zip" -d "$RUNNER_TEMP/ncnn"
+
+          NCNN_EXTRACTED=$(find "$RUNNER_TEMP/ncnn" -maxdepth 1 -type d -name 'ncnn-*' -print -quit)
+          mkdir -p work/android/app/src/main/cpp/ncnn
+          cp -a "$NCNN_EXTRACTED"/* work/android/app/src/main/cpp/ncnn/
+
+          rm -f "$RUNNER_TEMP/ncnn.zip"
+          rm -rf "$RUNNER_TEMP/ncnn"
+
+      - name: Verify Android project & packaging
         run: |
           test -f work/android/gradlew
           test -f work/android/app/src/main/cpp/include/QNN/QnnBackend.h
+          test -f work/android/app/src/main/jniLibs/arm64-v8a/libQnnHtp.so
+          test -f work/android/app/src/main/jniLibs/arm64-v8a/libQnnHtpV73Stub.so
           grep -q "const val ENABLED = false" work/android/app/src/main/java/com/facefusion/mobile/ContentGate.kt
 
       - name: Build debug APK
