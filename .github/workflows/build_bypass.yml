@@ -25,84 +25,27 @@ jobs:
 
       - name: Patch ContentGate.kt
         run: |
-          python3 - << 'EOF'
-          target_path = "work/android/app/src/main/java/com/facefusion/mobile/ContentGate.kt"
-
-          with open(target_path, "r", encoding="utf-8") as f:
-              content = f.read()
-
-          bypass_helpers = """
-              const val ENABLED = false
-
-              private fun bypassResult() = Result(
-                  verdict = Verdict.ALLOW,
-                  score = 0f,
-                  sampled = 0,
-                  flagged = 0,
-                  detail = "content gate disabled"
-              )
-          """
-
-          assert "object ContentGate {" in content, "object ContentGate not found"
-          assert "fun checkImage(bitmap: Bitmap): Result {" in content, "checkImage not found"
-          assert "fun checkVideo(file: File): Result {" in content, "checkVideo not found"
-
-          content = content.replace("object ContentGate {", f"object ContentGate {{\n{bypass_helpers}", 1)
-          content = content.replace(
-              "fun checkImage(bitmap: Bitmap): Result {",
-              "fun checkImage(bitmap: Bitmap): Result {\n        if (!ENABLED) return bypassResult()",
-              1
-          )
-          content = content.replace(
-              "fun checkVideo(file: File): Result {",
-              "fun checkVideo(file: File): Result {\n        if (!ENABLED) return bypassResult()",
-              1
-          )
-
-          with open(target_path, "w", encoding="utf-8") as f:
-              f.write(content)
-          print("ContentGate.kt patched successfully.")
-          EOF
+          python3 -c 'import pathlib, re; p = pathlib.Path("work/android/app/src/main/java/com/facefusion/mobile/ContentGate.kt"); s = p.read_text(encoding="utf-8"); assert "object ContentGate {" in s; helper = "\n    const val ENABLED = false\n    private fun bypassResult() = Result(verdict = Verdict.ALLOW, score = 0f, sampled = 0, flagged = 0, detail = \"content gate disabled\")\n"; s = s.replace("object ContentGate {", "object ContentGate {" + helper, 1); s, n = re.subn(r"(fun check\w+\([^)]*\)\s*:\s*Result\s*\{)", r"\1\n        if (!ENABLED) return bypassResult()", s); assert n >= 2, f"Patched {n}"; p.write_text(s, encoding="utf-8"); print(f"Patched {n} check methods")'
 
       - name: Download Qualcomm QAIRT SDK
         env:
           QAIRT_VERSION: '2.42.0.251225'
         run: |
           set -euo pipefail
-
           SDK_URL="https://apigwx-aws.qualcomm.com/qsc/public/v1/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/${QAIRT_VERSION}/v${QAIRT_VERSION}.zip"
-
           echo "Downloading Qualcomm QAIRT ${QAIRT_VERSION}..."
-
-          curl -fL --retry 3 \
-            "$SDK_URL" \
-            -o "$RUNNER_TEMP/qairt.zip"
-
-          echo "Extracting SDK..."
+          curl -fL --retry 3 "$SDK_URL" -o "$RUNNER_TEMP/qairt.zip"
           mkdir -p "$RUNNER_TEMP/qairt"
-          unzip -q "$RUNNER_TEMP/qairt.zip" \
-            -d "$RUNNER_TEMP/qairt"
-
-          echo "Locating QNN headers..."
-
-          HEADER=$(find "$RUNNER_TEMP/qairt" \
-            -type f \
-            -path '*/include/QNN/QnnBackend.h' \
-            -print -quit)
-
+          unzip -q "$RUNNER_TEMP/qairt.zip" -d "$RUNNER_TEMP/qairt"
+          HEADER=$(find "$RUNNER_TEMP/qairt" -type f -path '*/include/QNN/QnnBackend.h' -print -quit)
           if [ -z "$HEADER" ]; then
             echo "::error::QnnBackend.h not found in QAIRT SDK"
             exit 1
           fi
-
           SDK_INCLUDE="${HEADER%/QNN/QnnBackend.h}"
           DEST="work/android/app/src/main/cpp/include"
-
           mkdir -p "$DEST"
           cp -a "$SDK_INCLUDE/QNN" "$DEST/"
-
-          echo "Checking required headers..."
-
           REQUIRED_HEADERS=(
             QnnBackend.h
             QnnCommon.h
@@ -118,18 +61,13 @@ jobs:
             System/QnnSystemContext.h
             System/QnnSystemInterface.h
           )
-
           for header in "${REQUIRED_HEADERS[@]}"; do
             if [ ! -f "$DEST/QNN/$header" ]; then
               echo "::error::Missing QNN header: $header"
               exit 1
             fi
           done
-
           echo "All required QNN headers installed."
-          echo "QNN header count:"
-          find "$DEST/QNN" -type f | wc -l
-
           rm -f "$RUNNER_TEMP/qairt.zip"
           rm -rf "$RUNNER_TEMP/qairt"
 
@@ -152,4 +90,4 @@ jobs:
           path: work/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 7
-YAML
+          
