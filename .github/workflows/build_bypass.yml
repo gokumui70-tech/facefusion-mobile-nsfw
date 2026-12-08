@@ -1,4 +1,4 @@
-name: Build FaceFusion Mobile APK (Bypass + NPU)
+name: Build FaceFusion Mobile APK (Bypass + QAIRT 2.49)
 
 on:
   workflow_dispatch:
@@ -23,21 +23,23 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Patch ContentGate.kt
+      - name: Patch ContentGate.kt & set ADSP_LIBRARY_PATH
         run: |
           python3 -c 'import pathlib, re; p = pathlib.Path("work/android/app/src/main/java/com/facefusion/mobile/ContentGate.kt"); s = p.read_text(encoding="utf-8"); assert "object ContentGate {" in s; helper = "\n    const val ENABLED = false\n    private fun bypassResult() = Result(verdict = Verdict.ALLOW, score = 0f, sampled = 0, flagged = 0, detail = \"content gate disabled\")\n"; s = s.replace("object ContentGate {", "object ContentGate {" + helper, 1); s, n = re.subn(r"(fun check\w+\([^)]*\)\s*:\s*Result\s*\{)", r"\1\n        if (!ENABLED) return bypassResult()", s); assert n >= 2, f"Patched {n}"; p.write_text(s, encoding="utf-8"); print(f"Patched {n} check methods")'
+          python3 -c 'import pathlib; p = pathlib.Path("work/android/app/src/main/java/com/facefusion/mobile/MainActivity.kt"); s = p.read_text(encoding="utf-8"); inject = "super.onCreate(savedInstanceState)\n        try { android.system.Os.setenv(\"ADSP_LIBRARY_PATH\", applicationInfo.nativeLibraryDir, true) } catch (_: Throwable) {}"; assert "super.onCreate(savedInstanceState)" in s; s = s.replace("super.onCreate(savedInstanceState)", inject, 1); p.write_text(s, encoding="utf-8"); print("Injected ADSP_LIBRARY_PATH in MainActivity.kt")'
 
       - name: Enable native .so extraction for Hexagon DSP
         run: |
-          python3 -c 'import pathlib; p = pathlib.Path("work/android/app/build.gradle.kts"); is_kts = p.exists(); p = p if is_kts else pathlib.Path("work/android/app/build.gradle"); s = p.read_text(encoding="utf-8"); patch = "\n    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }\n" if is_kts else "\n    packagingOptions {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }\n"; s = s.replace("android {", "android {" + patch, 1) if "useLegacyPackaging" not in s else s; p.write_text(s, encoding="utf-8"); print("Updated", p)'
+          python3 -c 'import pathlib, re; p = pathlib.Path("work/android/app/build.gradle.kts"); is_kts = p.exists(); p = p if is_kts else pathlib.Path("work/android/app/build.gradle"); s = p.read_text(encoding="utf-8"); block = "\n    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }\n" if is_kts else "\n    packagingOptions {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }\n"; s, n = re.subn(r"(android\s*\{)", r"\1" + block, s, count=1) if "useLegacyPackaging" not in s else (s, 1); assert n == 1, "Failed to patch android block"; p.write_text(s, encoding="utf-8"); print("Updated", p)'
           python3 -c 'import pathlib; m = pathlib.Path("work/android/app/src/main/AndroidManifest.xml"); s = m.read_text(encoding="utf-8"); s = s.replace("<application", "<application android:extractNativeLibs=\"true\"", 1) if "extractNativeLibs" not in s else s; m.write_text(s, encoding="utf-8"); print("Updated AndroidManifest.xml")'
 
-      - name: Download Qualcomm QAIRT SDK (Headers + Runtime .so)
+      - name: Download Qualcomm QAIRT 2.49.0 SDK (Headers + Runtime .so)
         env:
-          QAIRT_VERSION: '2.42.0.251225'
+          QAIRT_VERSION: '2.49.0.260730'
         run: |
           set -euo pipefail
           SDK_URL="https://apigwx-aws.qualcomm.com/qsc/public/v1/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/${QAIRT_VERSION}/v${QAIRT_VERSION}.zip"
+          echo "Downloading Qualcomm QAIRT ${QAIRT_VERSION}..."
           curl -fL --retry 3 "$SDK_URL" -o "$RUNNER_TEMP/qairt.zip"
           mkdir -p "$RUNNER_TEMP/qairt"
           unzip -q "$RUNNER_TEMP/qairt.zip" -d "$RUNNER_TEMP/qairt"
@@ -50,29 +52,20 @@ jobs:
           JNI_DEST="work/android/app/src/main/jniLibs/arm64-v8a"
           mkdir -p "$INC_DEST" "$JNI_DEST"
 
+          # 1. QNN C++ headers
           cp -a "$SDK_ROOT/include/QNN" "$INC_DEST/"
+
+          # 2. Android ARM64 QNN runtime libraries
           cp -f "$SDK_ROOT"/lib/aarch64-android/libQnn*.so "$JNI_DEST/"
+
+          # 3. Hexagon DSP skeleton libraries (v68-v81)
           find "$SDK_ROOT/lib" -type f -name 'libQnnHtpV*Skel.so' -exec cp -f {} "$JNI_DEST/" \;
+
+          echo "Packaged QNN libraries:"
+          ls -lh "$JNI_DEST"
 
           rm -f "$RUNNER_TEMP/qairt.zip"
           rm -rf "$RUNNER_TEMP/qairt"
-
-      - name: Download NCNN Android Vulkan SDK
-        env:
-          NCNN_VERSION: '20241226'
-        run: |
-          set -euo pipefail
-          NCNN_ZIP="ncnn-${NCNN_VERSION}-android-vulkan.zip"
-          curl -fL --retry 3 "https://github.com/Tencent/ncnn/releases/download/${NCNN_VERSION}/${NCNN_ZIP}" -o "$RUNNER_TEMP/ncnn.zip"
-          mkdir -p "$RUNNER_TEMP/ncnn"
-          unzip -q "$RUNNER_TEMP/ncnn.zip" -d "$RUNNER_TEMP/ncnn"
-
-          NCNN_EXTRACTED=$(find "$RUNNER_TEMP/ncnn" -maxdepth 1 -type d -name 'ncnn-*' -print -quit)
-          mkdir -p work/android/app/src/main/cpp/ncnn
-          cp -a "$NCNN_EXTRACTED"/* work/android/app/src/main/cpp/ncnn/
-
-          rm -f "$RUNNER_TEMP/ncnn.zip"
-          rm -rf "$RUNNER_TEMP/ncnn"
 
       - name: Verify Android project & packaging
         run: |
@@ -81,6 +74,7 @@ jobs:
           test -f work/android/app/src/main/jniLibs/arm64-v8a/libQnnHtp.so
           test -f work/android/app/src/main/jniLibs/arm64-v8a/libQnnHtpV73Skel.so
           grep -q "const val ENABLED = false" work/android/app/src/main/java/com/facefusion/mobile/ContentGate.kt
+          grep -q "ADSP_LIBRARY_PATH" work/android/app/src/main/java/com/facefusion/mobile/MainActivity.kt
           grep -q "useLegacyPackaging = true" work/android/app/build.gradle*
 
       - name: Build debug APK
