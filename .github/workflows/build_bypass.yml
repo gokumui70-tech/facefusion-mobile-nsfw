@@ -1,72 +1,46 @@
-name: Compilar APK con Bypass
+
+name: Build FaceFusion Mobile APK
 
 on:
-  workflow_dispatch: # Permite ejecutar la compilación manualmente desde un botón
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Descargar código fuente
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Configurar Java 17
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '17'
 
-      - name: Aplicar parche en ContentGate.kt
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Verify Android project
         run: |
-          python3 - << 'EOF'
-          target_path = "work/android/app/src/main/java/com/facefusion/mobile/ContentGate.kt"
-          
-          with open(target_path, "r", encoding="utf-8") as f:
-              content = f.read()
+          test -f work/android/gradlew
+          test -f work/android/settings.gradle || \
+          test -f work/android/settings.gradle.kts
 
-          # Inserción de constantes y método de retorno directo
-          bypass_helpers = """
-              const val ENABLED = false
-
-              private fun bypassResult() = Result(
-                  verdict = Verdict.ALLOW,
-                  score = 0f,
-                  sampled = 0,
-                  flagged = 0,
-                  detail = "content gate disabled"
-              )
-          """
-          
-          content = content.replace("object ContentGate {", f"object ContentGate {{\n{bypass_helpers}", 1)
-
-          # Inserción en checkImage
-          content = content.replace(
-              "fun checkImage(bitmap: Bitmap): Result {",
-              "fun checkImage(bitmap: Bitmap): Result {\n        if (!ENABLED) return bypassResult()"
-          )
-
-          # Inserción en checkVideo
-          content = content.replace(
-              "fun checkVideo(file: File): Result {",
-              "fun checkVideo(file: File): Result {\n        if (!ENABLED) return bypassResult()"
-          )
-
-          with open(target_path, "w", encoding="utf-8") as f:
-              f.write(content)
-          print("Parche aplicado con éxito.")
-          EOF
-
-      - name: Configurar permisos de ejecución para Gradle
+      - name: Make Gradle executable
         run: chmod +x work/android/gradlew
 
-      - name: Compilar APK (Release / Debug)
+      - name: Build debug APK
         working-directory: work/android
-        run: ./gradlew assembleDebug
+        run: ./gradlew --no-daemon assembleDebug
 
-      - name: Subir APK modificado a Artifacts
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: facefusion-mobile-modded
+          name: facefusion-mobile-debug
           path: work/android/app/build/outputs/apk/debug/*.apk
-          
+          if-no-files-found: error
+          retention-days: 7
